@@ -42,11 +42,13 @@ from routes.cookbook_helpers import (
     _SSH_PORT_RE, _REMOTE_HOST_RE, _SESSION_ID_RE,
     _validate_repo_id, _validate_serve_model_id, _validate_include, _validate_remote_host, _validate_token,
     _validate_local_dir, _validate_ssh_port, _validate_gpus, _shell_path,
+    _validate_llama_cpp_wheel_suffix,
     _ps_squote, _bash_squote, _validate_serve_cmd, _parse_serve_phase,
     _safe_env_prefix, _local_tooling_path_export, _append_serve_preflight_exit_lines,
     _append_serve_exit_code_lines, _append_llama_cpp_linux_accel_build_lines, _cached_model_scan_script,
     _append_vllm_linux_preflight_lines, _ollama_bind_from_cmd, _pip_install_fallback_chain,
     _pip_install_no_cache, _user_shell_path_bootstrap, _venv_safe_local_pip_install_cmd,
+    _normalize_llama_cpp_pip_cmd, _llama_cpp_whl_index_url,
     _diagnose_serve_output, run_ssh_command_async,
     ModelDownloadRequest, ServeRequest,
 )
@@ -861,6 +863,8 @@ def setup_cookbook_routes() -> APIRouter:
         _validate_remote_host(req.remote_host)
         req.ssh_port = _validate_ssh_port(req.ssh_port)
         req.gpus = _validate_gpus(req.gpus)
+        req.wheel_suffix = _validate_llama_cpp_wheel_suffix(req.wheel_suffix)
+        req.source_wheel_hint = _validate_llama_cpp_wheel_suffix(req.source_wheel_hint)
         req.hf_token = req.hf_token or _load_stored_hf_token()
         _validate_token(req.hf_token)
         # Normalize away backslash-newline continuations (multi-line pasted
@@ -876,15 +880,31 @@ def setup_cookbook_routes() -> APIRouter:
             in_venv=sys.prefix != sys.base_prefix,
         )
         is_pip_install = bool(req.cmd and "pip install" in req.cmd)
+        is_llama_cpp_source_build = bool(
+            "llama-cpp-python" in req.cmd and "--no-binary llama-cpp-python" in req.cmd
+        )
+        def _source_cmake_args_for_suffix(suffix: str | None) -> str | None:
+            s = (suffix or "").strip().lower()
+            if not s:
+                return None
+            if s.startswith("cu"):
+                return "-DGGML_CUDA=on"
+            if s == "hip-radeon" or s.startswith("rocm"):
+                return "-DGGML_HIP=on"
+            if s == "vulkan":
+                return "-DGGML_VULKAN=on"
+            if s == "metal":
+                return "-DGGML_METAL=on"
+            return None
+
+        source_suffix = req.source_wheel_hint or req.wheel_suffix
+        source_cmake_args = _source_cmake_args_for_suffix(source_suffix) if is_llama_cpp_source_build else None
         remote = req.remote_host
         is_windows = req.platform == "windows"
         local_windows = IS_WINDOWS and not remote
         if is_windows or local_windows:
             if req.cmd.startswith("python3 "):
                 req.cmd = "python " + req.cmd[len("python3 "):]
-        if is_pip_install and ("llama-cpp-python" in req.cmd or "llama_cpp" in req.cmd) and (is_windows or local_windows):
-            if "--extra-index-url" not in req.cmd:
-                req.cmd += " --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu"
 
         if is_pip_install:
             # Keep big dependency wheel builds (vLLM, …) off the home filesystem's
@@ -893,10 +913,12 @@ def setup_cookbook_routes() -> APIRouter:
             req.cmd = _pip_install_no_cache(req.cmd)
             # Accept common aliases and enforce server extras for llama-cpp so
             # `python -m llama_cpp.server` has all runtime dependencies.
-            req.cmd = re.sub(r"(?<![A-Za-z0-9_.-])llama_cpp(?![A-Za-z0-9_.-])", "llama-cpp-python[server]", req.cmd)
-            req.cmd = re.sub(r"(?<![A-Za-z0-9_.-])llama-cpp-python(?!\[)", "llama-cpp-python[server]", req.cmd)
-            if "llama-cpp-python" in req.cmd and "--extra-index-url" not in req.cmd:
-                req.cmd += " --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu"
+            req.cmd = _normalize_llama_cpp_pip_cmd(
+                req.cmd,
+                add_prebuilt_index=not is_llama_cpp_source_build,
+                wheel_suffix=req.wheel_suffix,
+                force_cpu_prebuilt=bool(req.force_cpu_prebuilt),
+            )
             # PEP-508-style package spec — letters, digits, `.-_` for the
             # name; `[` `]` for extras; `<>=!~,` for version specifiers.
             # v2 review HIGH-14: tightened from the previous regex which
@@ -957,6 +979,9 @@ def setup_cookbook_routes() -> APIRouter:
                 ps_lines.append(f"$env:CUDA_VISIBLE_DEVICES = '{req.gpus}'")
             if req.env_prefix:
                 ps_lines.append(_safe_env_prefix(req.env_prefix))
+            if source_cmake_args:
+                ps_lines.append(f"$env:CMAKE_ARGS = '{_ps_squote(source_cmake_args)}'")
+                ps_lines.append(f"Write-Host \"[odysseus] llama.cpp source build CMAKE_ARGS: {source_cmake_args}\"")
             # Auto-install ollama if the command uses it
             if "ollama" in req.cmd:
                 ps_lines.append('# Check if ollama is available')
@@ -965,8 +990,7 @@ def setup_cookbook_routes() -> APIRouter:
                 ps_lines.append('  exit 1')
                 ps_lines.append('}')
             elif "llama_cpp" in req.cmd or "llama-server" in req.cmd:
-                ps_lines.append('# Auto-install llama.cpp — prefer a GPU-accelerated prebuilt binary for AMD,')
-                ps_lines.append('# fall back to the CPU pip wheel if no AMD GPU is present or download fails.')
+                ps_lines.append('# Auto-install llama-cpp-python server package when llama.cpp is missing.')
                 ps_lines.append('try { python -c "import llama_cpp" 2>$null } catch {}')
                 ps_lines.append('if ($LASTEXITCODE -ne 0) {')
                 ps_lines.append('  $llamaBin = "$env:LOCALAPPDATA\\llama-cpp\\bin\\llama-server.exe"')
@@ -974,28 +998,10 @@ def setup_cookbook_routes() -> APIRouter:
                 ps_lines.append('    $env:PATH = "$env:LOCALAPPDATA\\llama-cpp\\bin;$env:PATH"')
                 ps_lines.append('    Write-Host "llama-server already installed — using existing binary."')
                 ps_lines.append('  } else {')
-                ps_lines.append('    # Detect AMD GPU; sort by VRAM descending so dGPU wins over iGPU')
-                ps_lines.append('    $amdGpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match "AMD|Radeon|Ryzen AI" } | Sort-Object AdapterRAM -Descending | Select-Object -First 1')
-                ps_lines.append('    if ($amdGpu) {')
-                ps_lines.append('      $isRdna3Plus = $amdGpu.Name -match "RX [79]\\d{3}|Ryzen AI Max"')
-                ps_lines.append('      $asset = if ($isRdna3Plus) { "win-hip-radeon-x64" } else { "win-vulkan-x64" }')
-                ps_lines.append('      Write-Host "AMD GPU detected ($($amdGpu.Name)) — downloading llama.cpp $asset binary..."')
-                ps_lines.append('      try {')
-                ps_lines.append('        $rel = Invoke-RestMethod "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" -UseBasicParsing')
-                ps_lines.append('        $tag = $rel.tag_name')
-                ps_lines.append('        $zip = "$env:TEMP\\llama-$asset.zip"')
-                ps_lines.append('        $url = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-$asset.zip"')
-                ps_lines.append('        Invoke-WebRequest $url -OutFile $zip -UseBasicParsing')
-                ps_lines.append('        Expand-Archive $zip "$env:LOCALAPPDATA\\llama-cpp\\" -Force')
-                ps_lines.append('        $env:PATH = "$env:LOCALAPPDATA\\llama-cpp\\bin;$env:PATH"')
-                ps_lines.append('        Write-Host "llama-server installed ($tag, $asset)."')
-                ps_lines.append('      } catch {')
-                ps_lines.append('        Write-Host "Binary download failed — falling back to pip install..."')
-                ps_lines.append('        python -m pip install llama-cpp-python[server] --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu')
-                ps_lines.append('      }')
-                ps_lines.append('    } else {')
-                ps_lines.append('      Write-Host "Installing llama-cpp-python (CPU)..."')
-                ps_lines.append('      python -m pip install llama-cpp-python[server] --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu')
+                ps_lines.append('    Write-Host "Installing llama-cpp-python[server] (prebuilt wheel)..."')
+                ps_lines.append(f'    python -m pip install llama-cpp-python[server] --extra-index-url {_llama_cpp_whl_index_url()}')
+                ps_lines.append('    if ($LASTEXITCODE -ne 0) {')
+                ps_lines.append('      Write-Host "Install failed. Open Cookbook -> Dependencies and use llama_cpp Build Source for prerequisite checks and full logs."')
                 ps_lines.append('    }')
                 ps_lines.append('  }')
                 ps_lines.append('}')
@@ -1057,6 +1063,9 @@ def setup_cookbook_routes() -> APIRouter:
                 runner_lines.append(_safe_env_prefix(req.env_prefix))
             else:
                 runner_lines.append("deactivate 2>/dev/null; hash -r")
+            if source_cmake_args:
+                runner_lines.append(f"export CMAKE_ARGS='{_bash_squote(source_cmake_args)}'")
+                runner_lines.append(f"echo \"[odysseus] llama.cpp source build CMAKE_ARGS: {source_cmake_args}\"")
             # Show whether the HF token reached this server (masked) — a gated
             # model vLLM has to download will be denied without it.
             runner_lines.append(_HF_TOKEN_STATUS_SNIPPET)
@@ -1073,14 +1082,27 @@ def setup_cookbook_routes() -> APIRouter:
                 # /opt/homebrew = Apple Silicon, /usr/local = Intel; harmless on Linux.
                 runner_lines.append('export PATH="$HOME/.local/bin:$HOME/bin:$HOME/llama.cpp/build/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"')
                 if local_windows:
-                    # LOCAL Windows: no native source compilation (no cmake/compiler on Git Bash).
-                    # Just check python bindings (using native `python` binary) and fall back to pip install.
+                    # Disable AVX-512 VNNI tensor repacking on Windows. The precompiled
+                    # llama-cpp-python wheel enables CPU_REPACK by default and uses
+                    # AVX-512 VNNI (q4_K_8x8 format) which causes STATUS_ILLEGAL_INSTRUCTION
+                    # (0xc000001d) on CPUs where AVX-512 is absent or fused off (e.g.
+                    # Intel 12th-gen consumer/desktop, many VMs). AVX2 may report as
+                    # supported while AVX-512 is not — this env var is always safe to set.
+                    runner_lines.append('export GGML_CPU_REPACK=0')
+                    # LOCAL Windows: this path installs/reuses prebuilt
+                    # llama-cpp-python[server] only (no automatic source build).
+                    # If the import fails (SIGILL / unsupported CPU), we surface a
+                    # clear message directing the user to Dependencies -> Build Source.
                     runner_lines.append('if ! command -v llama-server &>/dev/null && ! python -c "import llama_cpp" 2>/dev/null; then')
                     runner_lines.append('  echo "llama-server not found — installing Python bindings..."')
-                    runner_lines.append(f"  {_pip_install_fallback_chain('llama-cpp-python[server]', python_cmd='python')} || true")
+                    runner_lines.append(f"  {_pip_install_fallback_chain('llama-cpp-python[server]', python_cmd='python -m pip')} || true")
+                    runner_lines.append('  if ! python -c "import llama_cpp" 2>/dev/null; then')
+                    runner_lines.append('    echo "Prebuilt wheel import failed on this CPU/VM. Open Cookbook -> Dependencies and run llama_cpp Build Source (it checks toolchain prerequisites and shows full build diagnostics)."')
+                    runner_lines.append('  fi')
                     runner_lines.append('fi')
                     runner_lines.append('if ! command -v llama-server &>/dev/null && ! python -c "import llama_cpp" 2>/dev/null; then')
                     runner_lines.append('  echo "ERROR: llama.cpp serving is not available after install attempts."')
+                    runner_lines.append('  echo "  Tip: install Visual Studio Build Tools (C++ workload) or MinGW so llama-cpp-python can be compiled for your CPU."')
                     runner_lines.append('  ODYSSEUS_PREFLIGHT_EXIT=127')
                     runner_lines.append('fi')
                 else:
@@ -2390,7 +2412,7 @@ def setup_cookbook_routes() -> APIRouter:
                 if has_exit and task_type == "serve":
                     # Serve tasks that exit are always errors — they should run indefinitely
                     status = "error"
-                elif has_exit and task_type == "download":
+                elif has_exit and task_type in ("download", "install"):
                     # Dependency installs are tracked as download tasks but only
                     # emit the generic runner exit marker, not HF download markers.
                     status = "completed" if exit_code == 0 else "error"
